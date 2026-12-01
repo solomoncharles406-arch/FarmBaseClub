@@ -3,12 +3,14 @@ import { LogIn, Lock, Eye, EyeOff, X, User, ArrowRight, CheckCircle2 } from 'luc
 import { Investor } from '../types';
 
 import { normalizeEmail, normalizePhoneDigits } from '../utils/registrationValidation';
+import { fetchInvestorsFromDb } from '../services/supabaseService';
 
 interface MemberLoginModalProps {
   isOpen: boolean;
   onClose: () => void;
   investors: Investor[];
   onSelectInvestor: (investor: Investor) => void;
+  onSyncInvestors?: (investors: Investor[]) => void;
   onGoToDashboard: () => void;
   onOpenRegister: () => void;
 }
@@ -18,6 +20,7 @@ export const MemberLoginModal: React.FC<MemberLoginModalProps> = ({
   onClose,
   investors,
   onSelectInvestor,
+  onSyncInvestors,
   onGoToDashboard,
   onOpenRegister,
 }) => {
@@ -33,6 +36,7 @@ export const MemberLoginModal: React.FC<MemberLoginModalProps> = ({
     return isRemembered ? (localStorage.getItem('farmbase_remember_password') || '') : '';
   });
   const [showPassword, setShowPassword] = useState(false);
+  const [isAuthenticating, setIsAuthenticating] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
   const [successMsg, setSuccessMsg] = useState('');
 
@@ -49,12 +53,13 @@ export const MemberLoginModal: React.FC<MemberLoginModalProps> = ({
       }
       setErrorMsg('');
       setSuccessMsg('');
+      setIsAuthenticating(false);
     }
   }, [isOpen]);
 
   if (!isOpen) return null;
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg('');
     setSuccessMsg('');
@@ -82,10 +87,27 @@ export const MemberLoginModal: React.FC<MemberLoginModalProps> = ({
       return false;
     };
 
-    // Match by email, normalized phone, or referral code from props or cached registered accounts
-    let found = investors.find(matchesUser);
+    setIsAuthenticating(true);
+    let found: Investor | undefined;
 
-    // Fallback: Check local storage for newly registered users if props haven't synced
+    // 1. Always try fetching authoritative fresh account data from Supabase DB first
+    try {
+      const dbInvestors = await fetchInvestorsFromDb();
+      if (dbInvestors !== null) {
+        if (onSyncInvestors) {
+          onSyncInvestors(dbInvestors);
+        }
+        found = dbInvestors.find(matchesUser);
+      }
+    } catch (err) {
+      console.warn('Supabase login lookup notice:', err);
+    }
+
+    // 2. Fallback to in-memory props / localStorage only if DB fetch was unavailable
+    if (!found) {
+      found = investors.find(matchesUser);
+    }
+
     if (!found) {
       try {
         const cached = localStorage.getItem('farmbase_all_investors');
@@ -99,6 +121,8 @@ export const MemberLoginModal: React.FC<MemberLoginModalProps> = ({
         console.warn('Failed reading cached investors in login modal:', err);
       }
     }
+
+    setIsAuthenticating(false);
 
     if (!found) {
       setErrorMsg('No registered account found with these credentials. Please check your details or create a new account.');
@@ -251,9 +275,10 @@ export const MemberLoginModal: React.FC<MemberLoginModalProps> = ({
 
               <button
                 type="submit"
-                className="w-full py-2.5 px-4 bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-sm rounded-xl transition shadow-lg shadow-emerald-950/60 cursor-pointer flex items-center justify-center gap-2"
+                disabled={isAuthenticating}
+                className="w-full py-2.5 px-4 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white font-bold text-sm rounded-xl transition shadow-lg shadow-emerald-950/60 cursor-pointer flex items-center justify-center gap-2"
               >
-                <span>Log In to Dashboard</span>
+                <span>{isAuthenticating ? 'Verifying Credentials...' : 'Log In to Dashboard'}</span>
                 <ArrowRight className="w-4 h-4" />
               </button>
             </form>

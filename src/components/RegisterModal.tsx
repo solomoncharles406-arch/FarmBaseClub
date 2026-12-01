@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import { UserPlus, Mail, Phone, Building2, CreditCard, User, X, CheckCircle, ArrowRight, Lock, Eye, EyeOff, FileText, AlertTriangle, ShieldAlert } from 'lucide-react';
 import { Investor } from '../types';
 import { TermsModal } from './TermsModal';
@@ -11,6 +11,7 @@ import {
   normalizeNameForComparison,
   getAllRegisteredInvestors,
 } from '../utils/registrationValidation';
+import { fetchInvestorsFromDb } from '../services/supabaseService';
 
 interface RegisterModalProps {
   isOpen: boolean;
@@ -41,11 +42,19 @@ export const RegisterModal: React.FC<RegisterModalProps> = ({
   const [submitted, setSubmitted] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
+  const [dbPool, setDbPool] = useState<Investor[]>([]);
 
-  // Cached pool of all registered investors (in-memory + localStorage)
+  useEffect(() => {
+    if (!isOpen) return;
+    fetchInvestorsFromDb().then((res) => {
+      if (res) setDbPool(res);
+    });
+  }, [isOpen]);
+
+  // Pool of all registered investors (DB + in-memory + cache)
   const allExistingInvestors = useMemo(() => {
-    return getAllRegisteredInvestors(investors);
-  }, [investors, isOpen]);
+    return getAllRegisteredInvestors(dbPool.length > 0 ? [...dbPool, ...investors] : investors);
+  }, [investors, dbPool, isOpen]);
 
   // Real-time conflict detection for individual fields
   const emailConflict = useMemo(() => {

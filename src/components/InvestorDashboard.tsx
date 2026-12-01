@@ -1,8 +1,9 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { Investor, BankDetails, AssistanceHistoryItem, AssistanceOrder, AdminControls, ReferralBonusRecord, ReferralWithdrawalRequest, PeerChatMessage, LiveAssistanceActivity } from '../types';
 import { NIGERIAN_BANKS } from '../data/banks';
 import { checkDuplicateRegistration, getAllRegisteredInvestors } from '../utils/registrationValidation';
 import { Logo } from './Logo';
+import { fetchPeerChatFromDb, savePeerChatToDb } from '../services/supabaseService';
 import {
   User,
   Copy,
@@ -156,6 +157,18 @@ export const InvestorDashboard: React.FC<InvestorDashboardProps> = ({
     (investor.referralEarnings || 0) === 0 && (!investor.referralBonusHistory || investor.referralBonusHistory.length === 0)
   );
 
+  // Sync local mirror state when investor data refreshes from database
+  useEffect(() => {
+    setEditBankName(investor.bankDetails.bankName || '');
+    setEditAccountNumber(investor.bankDetails.accountNumber || '');
+    setEditAccountName(investor.bankDetails.accountName || investor.fullName);
+    setEditPhone(investor.phone || '');
+    setBonusHistory(investor.referralBonusHistory || []);
+    setBonusHistoryWiped(
+      (investor.referralEarnings || 0) === 0 && (!investor.referralBonusHistory || investor.referralBonusHistory.length === 0)
+    );
+  }, [investor.id, investor.referralEarnings, investor.referralBonusHistory, investor.bankDetails.bankName, investor.bankDetails.accountNumber, investor.bankDetails.accountName, investor.fullName, investor.phone]);
+
   // Check if current user has an active pending withdrawal request
   const userPendingReferralRequest = referralWithdrawalRequests.find(
     (r) => r.investorId === investor.id && r.status === 'PENDING'
@@ -185,7 +198,7 @@ export const InvestorDashboard: React.FC<InvestorDashboardProps> = ({
     setTimeout(() => setToastNotice(null), 3800);
   };
 
-  const handleOpenPeerChat = (
+  const handleOpenPeerChat = async (
     orderId: string,
     counterpartyId: string,
     counterpartyName: string,
@@ -203,19 +216,7 @@ export const InvestorDashboard: React.FC<InvestorDashboardProps> = ({
       amount,
       bankDetails,
     });
-    try {
-      const saved = localStorage.getItem(`farmbase_peer_chat_${orderId}`);
-      if (saved) {
-        const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed) && parsed.length > 0) {
-          setChatMessages(parsed);
-          setIsPeerChatOpen(true);
-          return;
-        }
-      }
-    } catch (e) {
-      console.warn(e);
-    }
+
     const starter: PeerChatMessage = {
       id: `msg-${Date.now()}`,
       orderId,
@@ -230,6 +231,32 @@ export const InvestorDashboard: React.FC<InvestorDashboardProps> = ({
           : `Hello ${counterpartyName}, I see you are matched to pay ₦${(amount || 0).toLocaleString()} to my bank account. Please notify me here once sent.`,
       timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
     };
+
+    try {
+      const dbMessages = await fetchPeerChatFromDb(orderId);
+      if (dbMessages && dbMessages.length > 0) {
+        setChatMessages(dbMessages);
+        setIsPeerChatOpen(true);
+        return;
+      }
+    } catch (err) {
+      console.warn(err);
+    }
+
+    try {
+      const saved = localStorage.getItem(`farmbase_peer_chat_${orderId}`);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          setChatMessages(parsed);
+          setIsPeerChatOpen(true);
+          return;
+        }
+      }
+    } catch (e) {
+      console.warn(e);
+    }
+
     setChatMessages([starter]);
     setIsPeerChatOpen(true);
   };
@@ -258,6 +285,7 @@ export const InvestorDashboard: React.FC<InvestorDashboardProps> = ({
     } catch (e) {
       console.warn(e);
     }
+    savePeerChatToDb(chatCounterparty.orderId, updated).catch(console.warn);
   };
 
   const handleConfirmWithdrawBonus = () => {
@@ -451,11 +479,48 @@ export const InvestorDashboard: React.FC<InvestorDashboardProps> = ({
     showToast(`Direct message sent to ${recipientName}'s dashboard!`);
   };
 
-  // Responsive Payment Receipt File Handlers
-  const handleReceiptFile = (file: File) => {
+  // Responsive Payment Receipt File Handlers (compress image to data URL so it saves across devices in Supabase)
+  const compressImageToDataUrl = (file: File): Promise<string | undefined> => {
+    return new Promise((resolve) => {
+      if (!file.type.startsWith('image/')) {
+        resolve(undefined);
+        return;
+      }
+      const reader = new FileReader();
+      reader.onload = () => {
+        const result = typeof reader.result === 'string' ? reader.result : undefined;
+        if (!result) {
+          resolve(undefined);
+          return;
+        }
+        const img = new Image();
+        img.onload = () => {
+          const maxDim = 900;
+          const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
+          const canvas = document.createElement('canvas');
+          canvas.width = Math.round(img.width * scale);
+          canvas.height = Math.round(img.height * scale);
+          const ctx = canvas.getContext('2d');
+          if (!ctx) {
+            resolve(result.length <= 220000 ? result : undefined);
+            return;
+          }
+          ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+          const compressed = canvas.toDataURL('image/jpeg', 0.72);
+          resolve(compressed);
+        };
+        img.onerror = () => resolve(result.length <= 220000 ? result : undefined);
+        img.src = result;
+      };
+      reader.onerror = () => resolve(undefined);
+      reader.readAsDataURL(file);
+    });
+  };
+
+  const handleReceiptFile = async (file: File) => {
     const sizeInKb = (file.size / 1024).toFixed(1);
     const sizeStr = file.size > 1024 * 1024 ? `${(file.size / (1024 * 1024)).toFixed(2)} MB` : `${sizeInKb} KB`;
-    const previewUrl = file.type.startsWith('image/') ? URL.createObjectURL(file) : undefined;
+    const previewUrl = await compressImageToDataUrl(file);
     setAttachedReceiptFile({
       name: file.name,
       size: sizeStr,
@@ -512,7 +577,7 @@ export const InvestorDashboard: React.FC<InvestorDashboardProps> = ({
         (o) =>
           o.investorId === investor.id &&
           o.type === 'RENDER' &&
-          o.status === 'MATCHED' &&
+          (o.status === 'MATCHED' || o.status === 'PAYMENT_PENDING') &&
           Boolean(o.matchedWith?.investorName)
       )
     : [];
@@ -522,7 +587,7 @@ export const InvestorDashboard: React.FC<InvestorDashboardProps> = ({
         (o) =>
           o.investorId === investor.id &&
           o.type === 'GET' &&
-          o.status === 'MATCHED' &&
+          (o.status === 'MATCHED' || o.status === 'PAYMENT_PENDING') &&
           Boolean(o.matchedWith?.investorName)
       )
     : [];
@@ -533,13 +598,13 @@ export const InvestorDashboard: React.FC<InvestorDashboardProps> = ({
 
   const isReallyMatchedPay = Boolean(
     activePayMatch &&
-    activePayMatch.status === 'MATCHED' &&
+    (activePayMatch.status === 'MATCHED' || activePayMatch.status === 'PAYMENT_PENDING') &&
     activePayMatch.matchedWith?.investorName
   );
 
   const isReallyMatchedPayout = Boolean(
     activePayoutMatch &&
-    activePayoutMatch.status === 'MATCHED' &&
+    (activePayoutMatch.status === 'MATCHED' || activePayoutMatch.status === 'PAYMENT_PENDING') &&
     activePayoutMatch.matchedWith?.investorName
   );
 

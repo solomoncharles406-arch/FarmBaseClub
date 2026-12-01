@@ -38,13 +38,37 @@ import {
 import {
   fetchInvestorsFromDb,
   fetchOrdersFromDb,
+  fetchHistoryFromDb,
   fetchAdminControlsFromDb,
+  fetchInquiriesFromDb,
+  fetchReferralRequestsFromDb,
+  fetchLiveActivitiesFromDb,
   saveInvestorToDb,
+  saveInvestorToDbDetailed,
   deleteInvestorFromDb,
   saveOrderToDb,
+  saveHistoryToDb,
   saveAdminControlsToDb,
-  saveInquiryToDb
+  saveInquiryToDb,
+  updateInquiryInDb,
+  deleteInquiryFromDb,
+  saveReferralRequestToDb,
+  saveLiveActivitiesToDb,
 } from './services/supabaseService';
+
+const makeDirectMessageObj = (targetId: string | 'all', title: string, message: string) => ({
+  id: `msg-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+  title,
+  message,
+  timestamp: new Date().toLocaleString([], {
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  }),
+  isBroadcast: targetId === 'all',
+  type: 'info' as const,
+});
 
 export default function App() {
   const [activePage, setActivePage] = useState<'home' | 'about' | 'vision' | 'contact' | 'dashboard' | 'admin'>(() => {
@@ -135,6 +159,26 @@ export default function App() {
     return [];
   });
 
+  // Always-fresh refs to avoid stale closures in async handlers
+  const investorsRef = React.useRef(investors);
+  investorsRef.current = investors;
+  const ordersRef = React.useRef(assistanceOrders);
+  ordersRef.current = assistanceOrders;
+  const currentInvestorRef = React.useRef(currentInvestor);
+  currentInvestorRef.current = currentInvestor;
+  const liveActivitiesRef = React.useRef(liveActivities);
+  liveActivitiesRef.current = liveActivities;
+  const referralRequestsRef = React.useRef(referralWithdrawalRequests);
+  referralRequestsRef.current = referralWithdrawalRequests;
+
+  const cacheInvestorsLocally = (list: Investor[]) => {
+    try {
+      localStorage.setItem('farmbase_all_investors', JSON.stringify(list));
+    } catch (e) {
+      console.warn('Failed caching investors:', e);
+    }
+  };
+
   const handleUpdateLiveActivities = (newActivities: LiveAssistanceActivity[]) => {
     setLiveActivities(newActivities);
     try {
@@ -142,58 +186,121 @@ export default function App() {
     } catch (e) {
       console.warn('Could not persist live activities to storage:', e);
     }
+    saveLiveActivitiesToDb(newActivities).catch(console.warn);
   };
 
-  // Supabase Initial Hydration
+  const syncInvestorsFromExternalList = (dbList: Investor[]) => {
+    const map = new Map<string, Investor>();
+    INITIAL_INVESTORS.forEach((inv) => map.set(inv.email.toLowerCase(), inv));
+    dbList.forEach((inv) => {
+      if (inv && inv.email) {
+        map.set(inv.email.toLowerCase(), inv);
+      }
+    });
+    const merged = Array.from(map.values());
+    setInvestors(merged);
+    cacheInvestorsLocally(merged);
+    return merged;
+  };
+
+  // Supabase Authoritative Hydration & Cross-Device Live Sync
   useEffect(() => {
+    let isMounted = true;
+
     async function loadDataFromSupabase() {
       try {
-        const [dbInvestors, dbOrders, dbControls] = await Promise.all([
-          fetchInvestorsFromDb(),
-          fetchOrdersFromDb(),
-          fetchAdminControlsFromDb(),
-        ]);
+        const [dbInvestors, dbOrders, dbControls, dbHistory, dbInquiries, dbRefReqs, dbLive] =
+          await Promise.all([
+            fetchInvestorsFromDb(),
+            fetchOrdersFromDb(),
+            fetchAdminControlsFromDb(),
+            fetchHistoryFromDb(),
+            fetchInquiriesFromDb(),
+            fetchReferralRequestsFromDb(),
+            fetchLiveActivitiesFromDb(),
+          ]);
 
-        if (dbInvestors && dbInvestors.length > 0) {
-          setInvestors((prev) => {
-            const map = new Map<string, Investor>();
-            // 1. Seed demo investors
-            INITIAL_INVESTORS.forEach((inv) => map.set(inv.email.toLowerCase(), inv));
-            // 2. Database investors from Supabase
-            dbInvestors.forEach((inv) => map.set(inv.email.toLowerCase(), inv));
-            // 3. Local/newly registered accounts so they are NEVER overwritten
-            prev.forEach((inv) => {
-              if (inv && inv.email) {
-                map.set(inv.email.toLowerCase(), inv);
-              }
-            });
-            const merged = Array.from(map.values());
-            try {
-              localStorage.setItem('farmbase_all_investors', JSON.stringify(merged));
-            } catch (e) {
-              console.warn(e);
-            }
-            return merged;
-          });
+        if (!isMounted) return;
+
+        if (dbInvestors !== null) {
+          const authoritativeList = syncInvestorsFromExternalList(dbInvestors);
           setCurrentInvestor((prev) => {
-            const found = dbInvestors.find((inv) => inv.id === prev.id || inv.email.toLowerCase() === prev.email?.toLowerCase());
-            return found || prev;
+            if (!prev || prev.id === 'guest') {
+              const rememberedId = localStorage.getItem('farmbase_remembered_investor_id');
+              const rememberedEmail = localStorage.getItem('farmbase_remember_email');
+              if (rememberedId || rememberedEmail) {
+                const match = authoritativeList.find(
+                  (inv) =>
+                    inv.id === rememberedId ||
+                    (rememberedEmail && inv.email.toLowerCase() === rememberedEmail.toLowerCase())
+                );
+                if (match) return match;
+              }
+              return prev;
+            }
+            const found = authoritativeList.find(
+              (inv) => inv.id === prev.id || inv.email.toLowerCase() === prev.email?.toLowerCase()
+            );
+            return found || EMPTY_DEFAULT_INVESTOR;
           });
         }
 
-        if (dbOrders && dbOrders.length > 0) {
+        if (dbOrders !== null) {
           setAssistanceOrders(dbOrders);
         }
 
         if (dbControls) {
           setAdminControls(dbControls);
         }
+
+        if (dbHistory !== null) {
+          setAssistanceHistory(dbHistory);
+        }
+
+        if (dbInquiries !== null && dbInquiries.length > 0) {
+          setContactInquiries(dbInquiries);
+        }
+
+        if (dbRefReqs !== null) {
+          setReferralWithdrawalRequests(dbRefReqs);
+          try {
+            localStorage.setItem('farmbase_referral_withdrawal_requests', JSON.stringify(dbRefReqs));
+          } catch (e) {
+            console.warn(e);
+          }
+        }
+
+        if (dbLive !== null && dbLive.length > 0) {
+          setLiveActivities(dbLive);
+          try {
+            localStorage.setItem('farmbase_custom_live_activities', JSON.stringify(dbLive));
+          } catch (e) {
+            console.warn(e);
+          }
+        }
       } catch (err) {
-        console.warn('Supabase initial fetch notice:', err);
+        console.warn('Supabase sync notice:', err);
       }
     }
 
     loadDataFromSupabase();
+
+    const handleFocus = () => {
+      loadDataFromSupabase();
+    };
+    window.addEventListener('focus', handleFocus);
+
+    const intervalId = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        loadDataFromSupabase();
+      }
+    }, 12000);
+
+    return () => {
+      isMounted = false;
+      window.removeEventListener('focus', handleFocus);
+      window.clearInterval(intervalId);
+    };
   }, []);
 
   // Auth & Modal States
@@ -309,7 +416,7 @@ export default function App() {
         accountNumber: data.bankDetails?.accountNumber || '',
         accountName: data.bankDetails?.accountName || '',
       },
-      investors
+      investorsRef.current
     );
 
     if (localDupCheck.isDuplicate) {
@@ -339,7 +446,7 @@ export default function App() {
     }
 
     const randomSuffix = Math.floor(1000 + Math.random() * 9000);
-    const newId = `inv-${randomSuffix}`;
+    const newId = `inv-${Date.now().toString().slice(-4)}-${randomSuffix}`;
     const newInvestor: Investor = {
       ...data,
       id: newId,
@@ -354,18 +461,22 @@ export default function App() {
       status: 'PENDING',
     };
 
-    // 3. Immediately store in state and localStorage
+    // 3. Persist FIRST to Supabase database so accounts are guaranteed to save centrally
+    const dbSaveResult = await saveInvestorToDbDetailed(newInvestor);
+    if (!dbSaveResult.success) {
+      return {
+        success: false,
+        error: `Could not save account to database: ${dbSaveResult.error || 'Please check your connection and try again.'}`,
+      };
+    }
+
+    // 4. Store in state and localStorage cache
     setInvestors((prev) => {
       const updated = [newInvestor, ...prev];
-      try {
-        localStorage.setItem('farmbase_all_investors', JSON.stringify(updated));
-      } catch (err) {
-        console.warn('Failed to cache investors:', err);
-      }
+      cacheInvestorsLocally(updated);
       return updated;
     });
 
-    // 4. Store password in account password map
     try {
       const pwdMap = JSON.parse(localStorage.getItem('farmbase_account_passwords') || '{}');
       pwdMap[newInvestor.email.toLowerCase()] = data.password;
@@ -382,99 +493,115 @@ export default function App() {
     setIsMemberLoggedIn(true);
     setActivePage('dashboard');
 
-    // 5. Persist to Supabase database
-    try {
-      await saveInvestorToDb(newInvestor);
-    } catch (err) {
-      console.warn('Supabase save error for registered user:', err);
-    }
-
     return { success: true };
   };
 
   const handleApproveInvestor = async (investorId: string) => {
-    setInvestors((prev) => {
-      const updated = prev.map((inv) =>
-        inv.id === investorId ? { ...inv, status: 'ACTIVE' as const } : inv
-      );
-      try {
-        localStorage.setItem('farmbase_all_investors', JSON.stringify(updated));
-      } catch (e) {
-        console.warn('Error saving approved investor:', e);
-      }
-      return updated;
-    });
-    if (currentInvestor.id === investorId) {
-      setCurrentInvestor((prev) => ({ ...prev, status: 'ACTIVE' }));
-    }
-    const target = investors.find((inv) => inv.id === investorId);
-    if (target) {
-      await saveInvestorToDb({ ...target, status: 'ACTIVE' });
-    }
-    handleSendDirectMessage(
+    const msgObj = makeDirectMessageObj(
       investorId,
       'Account Approved & Activated',
       'Congratulations! Your Farm Base Club membership has been officially approved and activated by Central Administration. You can now fully render and receive peer assistance.'
     );
-  };
+    const target = investorsRef.current.find((inv) => inv.id === investorId);
+    const updatedTarget = target
+      ? { ...target, status: 'ACTIVE' as const, directMessage: msgObj }
+      : null;
 
-  const handleDeleteInvestor = (investorId: string) => {
-    // Permanently remove user account from state & local storage
     setInvestors((prev) => {
-      const updated = prev.filter((inv) => inv.id !== investorId);
-      try {
-        localStorage.setItem('farmbase_all_investors', JSON.stringify(updated));
-      } catch (e) {
-        console.warn('Error updating investors after deletion:', e);
-      }
+      const updated = prev.map((inv) =>
+        inv.id === investorId ? { ...inv, status: 'ACTIVE' as const, directMessage: msgObj } : inv
+      );
+      cacheInvestorsLocally(updated);
       return updated;
     });
-    deleteInvestorFromDb(investorId);
 
-    // Permanently delete all related assistance orders
+    if (currentInvestorRef.current.id === investorId) {
+      setCurrentInvestor((prev) => ({ ...prev, status: 'ACTIVE', directMessage: msgObj }));
+    }
+
+    if (updatedTarget) {
+      await saveInvestorToDb(updatedTarget);
+    }
+  };
+
+  const handleDeleteInvestor = async (investorId: string) => {
+    setInvestors((prev) => {
+      const updated = prev.filter((inv) => inv.id !== investorId);
+      cacheInvestorsLocally(updated);
+      return updated;
+    });
+
     setAssistanceOrders((prev) =>
       prev.filter(
         (ord) => ord.investorId !== investorId && ord.matchedWith?.investorId !== investorId
       )
     );
 
-    // Permanently delete assistance history
     setAssistanceHistory((prev) => prev.filter((h) => h.investorId !== investorId));
 
-    // Switch current investor if the active one was deleted
-    if (currentInvestor.id === investorId) {
-      const remaining = investors.filter((inv) => inv.id !== investorId);
-      if (remaining.length > 0) {
-        setCurrentInvestor(remaining[0]);
-      }
+    if (currentInvestorRef.current.id === investorId) {
+      const remaining = investorsRef.current.filter((inv) => inv.id !== investorId);
+      setCurrentInvestor(remaining.length > 0 ? remaining[0] : EMPTY_DEFAULT_INVESTOR);
     }
+
+    await deleteInvestorFromDb(investorId);
   };
 
   const handleApproveFarmSupport = (investorId: string, orderId?: string) => {
-    setInvestors((prev) =>
-      prev.map((inv) => {
-        if (inv.id === investorId) {
-          return {
-            ...inv,
-            status: 'ACTIVE',
-            dividendPercent: 0,
-            assistanceDate: new Date().toISOString().slice(0, 10),
-            withdrawalDate: new Date(Date.now() + 20 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10),
-          };
-        }
-        return inv;
-      })
-    );
-    if (orderId) {
-      setAssistanceOrders((prev) =>
-        prev.map((ord) => (ord.id === orderId ? { ...ord, status: 'MATCHED' } : ord))
-      );
-    }
-    handleSendDirectMessage(
+    const today = new Date().toISOString().slice(0, 10);
+    const withdrawal = new Date(Date.now() + 20 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+    const msgObj = makeDirectMessageObj(
       investorId,
       'Farm Support Approved (20-Day Cycle Started)',
       'Your agricultural capital assistance has been approved by Central Admin. Your 20-day cycle has commenced with up to 20% dividend yield.'
     );
+
+    const target = investorsRef.current.find((inv) => inv.id === investorId);
+    const updatedTarget = target
+      ? {
+          ...target,
+          status: 'ACTIVE' as const,
+          dividendPercent: 0,
+          assistanceDate: today,
+          withdrawalDate: withdrawal,
+          directMessage: msgObj,
+        }
+      : null;
+
+    setInvestors((prev) => {
+      const updated = prev.map((inv) =>
+        inv.id === investorId
+          ? {
+              ...inv,
+              status: 'ACTIVE' as const,
+              dividendPercent: 0,
+              assistanceDate: today,
+              withdrawalDate: withdrawal,
+              directMessage: msgObj,
+            }
+          : inv
+      );
+      cacheInvestorsLocally(updated);
+      return updated;
+    });
+
+    if (currentInvestorRef.current.id === investorId && updatedTarget) {
+      setCurrentInvestor(updatedTarget);
+    }
+    if (updatedTarget) {
+      saveInvestorToDb(updatedTarget).catch(console.warn);
+    }
+
+    if (orderId) {
+      const ordTarget = ordersRef.current.find((o) => o.id === orderId);
+      const updatedOrd = ordTarget ? { ...ordTarget, status: 'MATCHED' as const } : null;
+      setAssistanceOrders((prev) =>
+        prev.map((ord) => (ord.id === orderId ? { ...ord, status: 'MATCHED' as const } : ord))
+      );
+      if (updatedOrd) {
+        saveOrderToDb(updatedOrd, updatedTarget || undefined).catch(console.warn);
+      }
+    }
   };
 
   const handleViewUserDashboard = (investor: Investor) => {
@@ -483,7 +610,7 @@ export default function App() {
   };
 
   const handleRequestWithdrawReferralBonus = (investorId: string, amount: number) => {
-    const inv = investors.find((i) => i.id === investorId) || currentInvestor;
+    const inv = investorsRef.current.find((i) => i.id === investorId) || currentInvestorRef.current;
     const newRequest: ReferralWithdrawalRequest = {
       id: `ref-wdr-${Date.now()}`,
       investorId,
@@ -494,13 +621,15 @@ export default function App() {
       status: 'PENDING',
       createdAt: new Date().toISOString(),
     };
-    const updated = [newRequest, ...referralWithdrawalRequests.filter((r) => r.id !== newRequest.id)];
+    const updated = [newRequest, ...referralRequestsRef.current.filter((r) => r.id !== newRequest.id)];
     setReferralWithdrawalRequests(updated);
     try {
       localStorage.setItem('farmbase_referral_withdrawal_requests', JSON.stringify(updated));
     } catch (e) {
       console.warn(e);
     }
+    saveReferralRequestToDb(newRequest).catch(console.warn);
+
     handleSendDirectMessage(
       investorId,
       'Referral Withdrawal Request Submitted',
@@ -509,14 +638,17 @@ export default function App() {
   };
 
   const handleApproveReferralWithdrawal = (requestId: string) => {
-    const request = referralWithdrawalRequests.find((r) => r.id === requestId);
+    const request = referralRequestsRef.current.find((r) => r.id === requestId);
     if (!request) return;
 
-    // 1. Update request status
-    const updatedRequests: ReferralWithdrawalRequest[] = referralWithdrawalRequests.map((r) =>
-      r.id === requestId
-        ? { ...r, status: 'APPROVED' as const, approvedAt: new Date().toISOString() }
-        : r
+    const approvedRequest: ReferralWithdrawalRequest = {
+      ...request,
+      status: 'APPROVED',
+      approvedAt: new Date().toISOString(),
+    };
+
+    const updatedRequests = referralRequestsRef.current.map((r) =>
+      r.id === requestId ? approvedRequest : r
     );
     setReferralWithdrawalRequests(updatedRequests);
     try {
@@ -524,43 +656,63 @@ export default function App() {
     } catch (e) {
       console.warn(e);
     }
+    saveReferralRequestToDb(approvedRequest).catch(console.warn);
 
-    // 2. Wipe investor's referral earnings and bonus history (as required)
-    setInvestors((prev) =>
-      prev.map((inv) =>
+    const msgObj = makeDirectMessageObj(
+      request.investorId,
+      'Referral Bonus Withdrawal Approved',
+      `Farm Base Admin has APPROVED your referral bonus withdrawal of ₦${request.amount.toLocaleString()}. Payout released to ${request.bankDetails?.bankName} (${request.bankDetails?.accountNumber})! Your bonus accrual record has been settled.`
+    );
+
+    const targetInv = investorsRef.current.find((inv) => inv.id === request.investorId);
+    const updatedTargetInv = targetInv
+      ? {
+          ...targetInv,
+          referralEarnings: 0,
+          referralBonusHistory: [],
+          directMessage: msgObj,
+        }
+      : null;
+
+    setInvestors((prev) => {
+      const updated = prev.map((inv) =>
         inv.id === request.investorId
           ? {
               ...inv,
               referralEarnings: 0,
               referralBonusHistory: [],
+              directMessage: msgObj,
             }
           : inv
-      )
-    );
-    if (currentInvestor.id === request.investorId) {
+      );
+      cacheInvestorsLocally(updated);
+      return updated;
+    });
+    if (currentInvestorRef.current.id === request.investorId) {
       setCurrentInvestor((prev) => ({
         ...prev,
         referralEarnings: 0,
         referralBonusHistory: [],
+        directMessage: msgObj,
       }));
     }
-
-    // 3. Notify investor
-    handleSendDirectMessage(
-      request.investorId,
-      'Referral Bonus Withdrawal Approved',
-      `Farm Base Admin has APPROVED your referral bonus withdrawal of ₦${request.amount.toLocaleString()}. Payout released to ${request.bankDetails?.bankName} (${request.bankDetails?.accountNumber})! Your bonus accrual record has been settled.`
-    );
+    if (updatedTargetInv) {
+      saveInvestorToDb(updatedTargetInv).catch(console.warn);
+    }
   };
 
   const handleRejectReferralWithdrawal = (requestId: string, reason?: string) => {
-    const request = referralWithdrawalRequests.find((r) => r.id === requestId);
+    const request = referralRequestsRef.current.find((r) => r.id === requestId);
     if (!request) return;
 
-    const updatedRequests: ReferralWithdrawalRequest[] = referralWithdrawalRequests.map((r) =>
-      r.id === requestId
-        ? { ...r, status: 'REJECTED' as const, adminNote: reason || 'Requirements not satisfied' }
-        : r
+    const rejectedRequest: ReferralWithdrawalRequest = {
+      ...request,
+      status: 'REJECTED',
+      adminNote: reason || 'Requirements not satisfied',
+    };
+
+    const updatedRequests = referralRequestsRef.current.map((r) =>
+      r.id === requestId ? rejectedRequest : r
     );
     setReferralWithdrawalRequests(updatedRequests);
     try {
@@ -568,6 +720,7 @@ export default function App() {
     } catch (e) {
       console.warn(e);
     }
+    saveReferralRequestToDb(rejectedRequest).catch(console.warn);
 
     handleSendDirectMessage(
       request.investorId,
@@ -581,11 +734,12 @@ export default function App() {
   };
 
   const handleUpdateBankDetails = (bankDetails: BankDetails, phone: string) => {
-    const otherInvestors = investors.filter((inv) => inv.id !== currentInvestor.id);
+    const activeInv = currentInvestorRef.current;
+    const otherInvestors = investorsRef.current.filter((inv) => inv.id !== activeInv.id);
     const dupCheck = checkDuplicateRegistration(
       {
-        fullName: currentInvestor.fullName,
-        email: currentInvestor.email,
+        fullName: activeInv.fullName,
+        email: activeInv.email,
         phone,
         accountNumber: bankDetails.accountNumber,
         accountName: bankDetails.accountName,
@@ -598,42 +752,35 @@ export default function App() {
       return;
     }
 
+    const updatedActive = { ...activeInv, bankDetails, phone };
     setInvestors((prev) => {
       const updated = prev.map((inv) =>
-        inv.id === currentInvestor.id
-          ? { ...inv, bankDetails, phone }
-          : inv
+        inv.id === activeInv.id ? { ...inv, bankDetails, phone } : inv
       );
-      try {
-        localStorage.setItem('farmbase_all_investors', JSON.stringify(updated));
-      } catch (e) {
-        console.warn(e);
-      }
+      cacheInvestorsLocally(updated);
       return updated;
     });
-    setCurrentInvestor((prev) => {
-      const updated = {
-        ...prev,
-        bankDetails,
-        phone,
-      };
-      saveInvestorToDb(updated).catch(console.warn);
-      return updated;
-    });
+    setCurrentInvestor(updatedActive);
+    saveInvestorToDb(updatedActive).catch(console.warn);
   };
 
   const handleDepositWallet = (amount: number) => {
-    setInvestors((prev) =>
-      prev.map((inv) =>
-        inv.id === currentInvestor.id
+    const activeInv = currentInvestorRef.current;
+    const updatedActive = {
+      ...activeInv,
+      walletBalance: (activeInv.walletBalance || 0) + amount,
+    };
+    setInvestors((prev) => {
+      const updated = prev.map((inv) =>
+        inv.id === activeInv.id
           ? { ...inv, walletBalance: (inv.walletBalance || 0) + amount }
           : inv
-      )
-    );
-    setCurrentInvestor((prev) => ({
-      ...prev,
-      walletBalance: (prev.walletBalance || 0) + amount,
-    }));
+      );
+      cacheInvestorsLocally(updated);
+      return updated;
+    });
+    setCurrentInvestor(updatedActive);
+    saveInvestorToDb(updatedActive).catch(console.warn);
   };
 
   const handleSubmitProofOfPayment = (
@@ -641,108 +788,140 @@ export default function App() {
     proof: { receiptUrl: string; receiptName: string; note: string }
   ) => {
     const nowTime = new Date().toISOString().replace('T', ' ').slice(0, 16);
+    const activeInv = currentInvestorRef.current;
     let recipientId: string | null = null;
     let payerName = '';
     let assistAmount = 0;
 
-    setAssistanceOrders((prev) =>
-      prev.map((ord) => {
-        if (ord.id === orderId || ord.matchedWith?.orderId === orderId) {
-          payerName = ord.type === 'RENDER' ? ord.investorName : ord.matchedWith?.investorName || '';
-          recipientId = ord.type === 'RENDER' ? (ord.matchedWith?.investorId || null) : ord.investorId;
-          assistAmount = ord.amount;
-          return {
-            ...ord,
-            status: 'PAYMENT_PENDING' as const,
-            proofSubmitted: true,
-            proofReceiptUrl: proof.receiptUrl,
-            proofReceiptName: proof.receiptName,
-            proofNote: proof.note,
-            proofSubmittedAt: nowTime,
-            matchedWith: ord.matchedWith
-              ? {
-                  ...ord.matchedWith,
-                  proofSubmitted: true,
-                  proofReceiptUrl: proof.receiptUrl,
-                  proofReceiptName: proof.receiptName,
-                  proofNote: proof.note,
-                  proofSubmittedAt: nowTime,
-                }
-              : undefined,
-          };
-        }
-        return ord;
-      })
-    );
-
-    // Keep payer in PENDING until admin approves
-    setInvestors((prev) => {
-      const updated = prev.map((inv) =>
-        inv.id === currentInvestor.id
-          ? { ...inv, status: 'PENDING' as const, dividendPercent: 0 }
-          : inv
-      );
-      try {
-        localStorage.setItem('farmbase_all_investors', JSON.stringify(updated));
-      } catch (e) {
-        console.warn(e);
+    const updatedOrdersToSave: AssistanceOrder[] = [];
+    const nextOrders = ordersRef.current.map((ord) => {
+      if (ord.id === orderId || ord.matchedWith?.orderId === orderId) {
+        payerName = ord.type === 'RENDER' ? ord.investorName : ord.matchedWith?.investorName || '';
+        recipientId = ord.type === 'RENDER' ? ord.matchedWith?.investorId || null : ord.investorId;
+        assistAmount = ord.amount;
+        const updatedOrd: AssistanceOrder = {
+          ...ord,
+          status: 'PAYMENT_PENDING',
+          proofSubmitted: true,
+          proofReceiptUrl: proof.receiptUrl,
+          proofReceiptName: proof.receiptName,
+          proofNote: proof.note,
+          proofSubmittedAt: nowTime,
+          matchedWith: ord.matchedWith
+            ? {
+                ...ord.matchedWith,
+                proofSubmitted: true,
+                proofReceiptUrl: proof.receiptUrl,
+                proofReceiptName: proof.receiptName,
+                proofNote: proof.note,
+                proofSubmittedAt: nowTime,
+              }
+            : undefined,
+        };
+        updatedOrdersToSave.push(updatedOrd);
+        return updatedOrd;
       }
-      return updated;
+      return ord;
     });
-    setCurrentInvestor((prev) => ({ ...prev, status: 'PENDING' as const, dividendPercent: 0 }));
 
-    handleSendDirectMessage(
-      currentInvestor.id,
+    setAssistanceOrders(nextOrders);
+
+    const payerMsg = makeDirectMessageObj(
+      activeInv.id,
       'Proof of Payment Uploaded',
       `Your proof of payment for ₦${assistAmount.toLocaleString()} has been uploaded and submitted to Central Admin. Your 20-day growth progress will start counting as soon as Admin reviews and approves it.`
     );
 
-    if (recipientId) {
-      handleSendDirectMessage(
-        recipientId,
-        'Payment Proof Uploaded by Supporter',
-        `${payerName || 'Your matched supporter'} has uploaded transfer proof (₦${assistAmount.toLocaleString()}) to your bank account. Please verify your bank and click 'Confirm to Admin I Have Received Assistance' on your dashboard.`
-      );
+    const updatedPayer: Investor = {
+      ...activeInv,
+      status: 'PENDING',
+      dividendPercent: 0,
+      directMessage: payerMsg,
+    };
+
+    const recipientMsg = recipientId
+      ? makeDirectMessageObj(
+          recipientId,
+          'Payment Proof Uploaded by Supporter',
+          `${payerName || 'Your matched supporter'} has uploaded transfer proof (₦${assistAmount.toLocaleString()}) to your bank account. Please verify your bank and click 'Confirm to Admin I Have Received Assistance' on your dashboard.`
+        )
+      : null;
+
+    setInvestors((prev) => {
+      const updated = prev.map((inv) => {
+        if (inv.id === activeInv.id) {
+          return { ...inv, status: 'PENDING' as const, dividendPercent: 0, directMessage: payerMsg };
+        }
+        if (recipientId && inv.id === recipientId && recipientMsg) {
+          return { ...inv, directMessage: recipientMsg };
+        }
+        return inv;
+      });
+      cacheInvestorsLocally(updated);
+      return updated;
+    });
+    setCurrentInvestor(updatedPayer);
+
+    saveInvestorToDb(updatedPayer).then(() => {
+      updatedOrdersToSave.forEach((ord) => {
+        const owner = investorsRef.current.find((i) => i.id === ord.investorId);
+        saveOrderToDb(ord, owner).catch(console.warn);
+      });
+    });
+
+    if (recipientId && recipientMsg) {
+      const recInv = investorsRef.current.find((i) => i.id === recipientId);
+      if (recInv) {
+        saveInvestorToDb({ ...recInv, directMessage: recipientMsg }).catch(console.warn);
+      }
     }
   };
 
   const handleConfirmReceivedPayment = (orderId: string) => {
     const nowTime = new Date().toISOString().replace('T', ' ').slice(0, 16);
+    const activeInv = currentInvestorRef.current;
     let payerId: string | null = null;
     let recipientName = '';
     let amount = 0;
 
-    setAssistanceOrders((prev) =>
-      prev.map((ord) => {
-        if (ord.id === orderId || ord.matchedWith?.orderId === orderId) {
-          if (ord.type === 'GET') {
-            recipientName = ord.investorName;
-            payerId = ord.matchedWith?.investorId || null;
-            amount = ord.amount;
-          } else {
-            payerId = ord.investorId;
-            recipientName = ord.matchedWith?.investorName || '';
-            amount = ord.amount;
-          }
-          return {
-            ...ord,
-            recipientConfirmed: true,
-            recipientConfirmedAt: nowTime,
-            matchedWith: ord.matchedWith
-              ? {
-                  ...ord.matchedWith,
-                  recipientConfirmed: true,
-                  recipientConfirmedAt: nowTime,
-                }
-              : undefined,
-          };
+    const updatedOrdersToSave: AssistanceOrder[] = [];
+    const nextOrders = ordersRef.current.map((ord) => {
+      if (ord.id === orderId || ord.matchedWith?.orderId === orderId) {
+        if (ord.type === 'GET') {
+          recipientName = ord.investorName;
+          payerId = ord.matchedWith?.investorId || null;
+          amount = ord.amount;
+        } else {
+          payerId = ord.investorId;
+          recipientName = ord.matchedWith?.investorName || '';
+          amount = ord.amount;
         }
-        return ord;
-      })
-    );
+        const updatedOrd: AssistanceOrder = {
+          ...ord,
+          recipientConfirmed: true,
+          recipientConfirmedAt: nowTime,
+          matchedWith: ord.matchedWith
+            ? {
+                ...ord.matchedWith,
+                recipientConfirmed: true,
+                recipientConfirmedAt: nowTime,
+              }
+            : undefined,
+        };
+        updatedOrdersToSave.push(updatedOrd);
+        return updatedOrd;
+      }
+      return ord;
+    });
+
+    setAssistanceOrders(nextOrders);
+    updatedOrdersToSave.forEach((ord) => {
+      const owner = investorsRef.current.find((i) => i.id === ord.investorId);
+      saveOrderToDb(ord, owner).catch(console.warn);
+    });
 
     handleSendDirectMessage(
-      currentInvestor.id,
+      activeInv.id,
       'Assistance Receipt Confirmed to Admin',
       `You have confirmed to Admin that you received ₦${amount.toLocaleString()} assistance in your bank account. Central Admin will complete final approval.`
     );
@@ -761,15 +940,16 @@ export default function App() {
     setActivePage('dashboard');
   };
 
-  const handleSubmitRenderOrder = (amount: number, proofNote?: string) => {
+  const handleSubmitRenderOrder = async (amount: number, proofNote?: string) => {
+    const activeInv = currentInvestorRef.current;
     const newOrder: AssistanceOrder = {
       id: `ORD-R-${Math.floor(100 + Math.random() * 900)}`,
       type: 'RENDER',
-      investorId: currentInvestor.id,
-      investorName: currentInvestor.fullName,
-      phone: currentInvestor.phone,
+      investorId: activeInv.id,
+      investorName: activeInv.fullName,
+      phone: activeInv.phone,
       amount,
-      bankDetails: currentInvestor.bankDetails,
+      bankDetails: activeInv.bankDetails,
       status: 'WAITING_MATCH',
       proofOfPaymentNote: proofNote,
       createdAt: new Date().toISOString().replace('T', ' ').slice(0, 16),
@@ -778,131 +958,144 @@ export default function App() {
     const today = new Date();
     const withdrawal = new Date(today);
     withdrawal.setDate(today.getDate() + 20);
+    const todayStr = today.toISOString().split('T')[0];
+    const withdrawalStr = withdrawal.toISOString().split('T')[0];
 
     const newHistoryItem: AssistanceHistoryItem = {
       id: `hist-${Date.now()}`,
-      investorId: currentInvestor.id,
+      investorId: activeInv.id,
       sector: 'Mechanized Grain & Hybrid Maize Production',
       amount,
-      expectedYield: Math.round(amount * 0.20),
-      dateAssisted: today.toISOString().split('T')[0],
-      withdrawalDate: withdrawal.toISOString().split('T')[0],
+      expectedYield: Math.round(amount * 0.2),
+      dateAssisted: todayStr,
+      withdrawalDate: withdrawalStr,
       progressPercent: 0,
       status: 'ACTIVE_GROWTH',
     };
 
-    setAssistanceHistory((prev) => [newHistoryItem, ...prev]);
+    const referrerBonusMsg = activeInv.referredByCode
+      ? makeDirectMessageObj(
+          activeInv.id,
+          'Support Rendered - Referrer Bonus Credited',
+          `You rendered ₦${amount.toLocaleString()} agricultural support! Because you rendered support, your referrer has been credited with their ₦4,000 referral bonus.`
+        )
+      : activeInv.directMessage;
 
-    setAssistanceOrders((prev) => [newOrder, ...prev]);
-    setInvestors((prev) =>
-      prev.map((inv) =>
-        inv.id === currentInvestor.id
-          ? {
-              ...inv,
-              activeAssistance: (inv.activeAssistance || 0) + amount,
-              totalAssisted: (inv.totalAssisted || 0) + amount,
-              assistanceDate: today.toISOString().split('T')[0],
-              withdrawalDate: withdrawal.toISOString().split('T')[0],
-              dividendPercent: Math.min(inv.dividendPercent || 20, 20),
-            }
-          : inv
-      )
-    );
-    setCurrentInvestor((prev) => ({
-      ...prev,
-      activeAssistance: (prev.activeAssistance || 0) + amount,
-      totalAssisted: (prev.totalAssisted || 0) + amount,
-      assistanceDate: today.toISOString().split('T')[0],
-      withdrawalDate: withdrawal.toISOString().split('T')[0],
-    }));
+    const updatedPayer: Investor = {
+      ...activeInv,
+      activeAssistance: (activeInv.activeAssistance || 0) + amount,
+      totalAssisted: (activeInv.totalAssisted || 0) + amount,
+      assistanceDate: todayStr,
+      withdrawalDate: withdrawalStr,
+      dividendPercent: Math.min(activeInv.dividendPercent || 20, 20),
+      directMessage: referrerBonusMsg,
+    };
 
-    // BUSINESS RULE: Referral bonus ONLY adds when the referred person renders support to another person
-    if (currentInvestor.referredByCode) {
+    let updatedReferrerToSave: Investor | null = null;
+    if (activeInv.referredByCode) {
       const bonusAmt = 4000;
-      setInvestors((prev) =>
-        prev.map((inv) => {
-          if (
-            inv.referralCode.toLowerCase() === currentInvestor.referredByCode?.toLowerCase() ||
-            currentInvestor.referredByCode?.toLowerCase().includes(inv.referralCode.toLowerCase())
-          ) {
-            const history = inv.referralBonusHistory || [];
-            const alreadyAccrued = history.some(
-              (h) => h.refereeName === currentInvestor.fullName && h.status === 'ACCRUED'
-            );
-            if (!alreadyAccrued) {
-              const updatedHistory: ReferralBonusRecord[] = [
-                {
-                  id: `bon-acc-${Date.now()}`,
-                  refereeName: currentInvestor.fullName,
-                  amount: bonusAmt,
-                  date: new Date().toISOString().slice(0, 10),
-                  status: 'ACCRUED',
-                  supportRendered: true,
-                  supportAmount: amount,
-                },
-                ...history.filter((h) => h.refereeName !== currentInvestor.fullName),
-              ];
-              return {
-                ...inv,
-                referralEarnings: (inv.referralEarnings || 0) + bonusAmt,
-                walletBalance: (inv.walletBalance || 0) + bonusAmt,
-                referralBonusHistory: updatedHistory,
-              };
-            }
-          }
-          return inv;
-        })
+      const matchedReferrer = investorsRef.current.find(
+        (inv) =>
+          inv.referralCode.toLowerCase() === activeInv.referredByCode?.toLowerCase() ||
+          activeInv.referredByCode?.toLowerCase().includes(inv.referralCode.toLowerCase())
       );
-      handleSendDirectMessage(
-        currentInvestor.id,
-        'Support Rendered - Referrer Bonus Credited',
-        `You rendered ₦${amount.toLocaleString()} agricultural support! Because you rendered support, your referrer has been credited with their ₦4,000 referral bonus.`
-      );
+      if (matchedReferrer) {
+        const history = matchedReferrer.referralBonusHistory || [];
+        const alreadyAccrued = history.some(
+          (h) => h.refereeName === activeInv.fullName && h.status === 'ACCRUED'
+        );
+        if (!alreadyAccrued) {
+          const updatedHistory: ReferralBonusRecord[] = [
+            {
+              id: `bon-acc-${Date.now()}`,
+              refereeName: activeInv.fullName,
+              amount: bonusAmt,
+              date: new Date().toISOString().slice(0, 10),
+              status: 'ACCRUED',
+              supportRendered: true,
+              supportAmount: amount,
+            },
+            ...history.filter((h) => h.refereeName !== activeInv.fullName),
+          ];
+          updatedReferrerToSave = {
+            ...matchedReferrer,
+            referralEarnings: (matchedReferrer.referralEarnings || 0) + bonusAmt,
+            walletBalance: (matchedReferrer.walletBalance || 0) + bonusAmt,
+            referralBonusHistory: updatedHistory,
+          };
+        }
+      }
     }
 
-    // Prepend to Live Movable Assistance Feed
+    setAssistanceHistory((prev) => [newHistoryItem, ...prev]);
+    setAssistanceOrders((prev) => [newOrder, ...prev]);
+    setInvestors((prev) => {
+      const updated = prev.map((inv) => {
+        if (inv.id === activeInv.id) return updatedPayer;
+        if (updatedReferrerToSave && inv.id === updatedReferrerToSave.id) {
+          return updatedReferrerToSave;
+        }
+        return inv;
+      });
+      cacheInvestorsLocally(updated);
+      return updated;
+    });
+    setCurrentInvestor(updatedPayer);
+
     const newLiveRender: LiveAssistanceActivity = {
       id: `live-r-${Date.now()}`,
       type: 'RENDERED',
-      personName: currentInvestor.fullName,
+      personName: activeInv.fullName,
       amount,
       timeAgo: 'Just now',
       sectorOrCoop: 'Mechanized Farming Sponsorship',
       location: 'Enugu State',
       note: proofNote || 'Agricultural assistance pledged & matched',
     };
-    setLiveActivities((prev) => [newLiveRender, ...prev]);
+    const nextLive = [newLiveRender, ...liveActivitiesRef.current];
+    handleUpdateLiveActivities(nextLive);
+
+    // Persist to Supabase in FK-safe order
+    await saveInvestorToDb(updatedPayer);
+    await saveOrderToDb(newOrder, updatedPayer);
+    await saveHistoryToDb(newHistoryItem);
+    if (updatedReferrerToSave) {
+      await saveInvestorToDb(updatedReferrerToSave);
+    }
   };
 
-  const handleSubmitGetOrder = (amount: number) => {
+  const handleSubmitGetOrder = async (amount: number) => {
+    const activeInv = currentInvestorRef.current;
     const newOrder: AssistanceOrder = {
       id: `ORD-G-${Math.floor(100 + Math.random() * 900)}`,
       type: 'GET',
-      investorId: currentInvestor.id,
-      investorName: currentInvestor.fullName,
-      phone: currentInvestor.phone,
+      investorId: activeInv.id,
+      investorName: activeInv.fullName,
+      phone: activeInv.phone,
       amount,
-      bankDetails: currentInvestor.bankDetails,
+      bankDetails: activeInv.bankDetails,
       status: 'WAITING_MATCH',
       createdAt: new Date().toISOString().replace('T', ' ').slice(0, 16),
     };
 
     setAssistanceOrders((prev) => [newOrder, ...prev]);
-    saveOrderToDb(newOrder);
 
-    // Prepend to Live Movable Assistance Feed
     const newLiveGet: LiveAssistanceActivity = {
       id: `live-g-${Date.now()}`,
       type: 'GOT',
-      personName: currentInvestor.fullName,
+      personName: activeInv.fullName,
       amount,
       timeAgo: 'Just now',
-      bankName: currentInvestor.bankDetails.bankName,
+      bankName: activeInv.bankDetails.bankName,
       sectorOrCoop: 'Assistance Withdrawal Payout',
       location: 'Enugu State',
       note: 'Payment demand dispatched for peer fulfillment',
     };
-    setLiveActivities((prev) => [newLiveGet, ...prev]);
+    const nextLive = [newLiveGet, ...liveActivitiesRef.current];
+    handleUpdateLiveActivities(nextLive);
+
+    await saveInvestorToDb(activeInv);
+    await saveOrderToDb(newOrder, activeInv);
   };
 
   const handleUpdateAdminControls = (controls: Partial<AdminControls>) => {
@@ -918,64 +1111,90 @@ export default function App() {
   };
 
   const handleToggleUserDividendPause = (investorId: string) => {
-    setInvestors((prev) =>
-      prev.map((inv) =>
+    const target = investorsRef.current.find((inv) => inv.id === investorId);
+    const updatedTarget = target ? { ...target, dividendPaused: !target.dividendPaused } : null;
+
+    setInvestors((prev) => {
+      const updated = prev.map((inv) =>
         inv.id === investorId ? { ...inv, dividendPaused: !inv.dividendPaused } : inv
-      )
-    );
-    if (currentInvestor.id === investorId) {
+      );
+      cacheInvestorsLocally(updated);
+      return updated;
+    });
+    if (currentInvestorRef.current.id === investorId) {
       setCurrentInvestor((prev) => ({ ...prev, dividendPaused: !prev.dividendPaused }));
+    }
+    if (updatedTarget) {
+      saveInvestorToDb(updatedTarget).catch(console.warn);
     }
   };
 
   const handleToggleUserWithdrawalLock = (investorId: string) => {
-    setInvestors((prev) =>
-      prev.map((inv) =>
+    const target = investorsRef.current.find((inv) => inv.id === investorId);
+    const updatedTarget = target ? { ...target, withdrawalLocked: !target.withdrawalLocked } : null;
+
+    setInvestors((prev) => {
+      const updated = prev.map((inv) =>
         inv.id === investorId ? { ...inv, withdrawalLocked: !inv.withdrawalLocked } : inv
-      )
-    );
-    if (currentInvestor.id === investorId) {
+      );
+      cacheInvestorsLocally(updated);
+      return updated;
+    });
+    if (currentInvestorRef.current.id === investorId) {
       setCurrentInvestor((prev) => ({ ...prev, withdrawalLocked: !prev.withdrawalLocked }));
+    }
+    if (updatedTarget) {
+      saveInvestorToDb(updatedTarget).catch(console.warn);
     }
   };
 
   const handleUpdateUserDividendPercent = (investorId: string, percent: number) => {
-    setInvestors((prev) =>
-      prev.map((inv) =>
+    const target = investorsRef.current.find((inv) => inv.id === investorId);
+    const updatedTarget = target ? { ...target, dividendPercent: percent } : null;
+
+    setInvestors((prev) => {
+      const updated = prev.map((inv) =>
         inv.id === investorId ? { ...inv, dividendPercent: percent } : inv
-      )
-    );
-    if (currentInvestor.id === investorId) {
+      );
+      cacheInvestorsLocally(updated);
+      return updated;
+    });
+    if (currentInvestorRef.current.id === investorId) {
       setCurrentInvestor((prev) => ({ ...prev, dividendPercent: percent }));
+    }
+    if (updatedTarget) {
+      saveInvestorToDb(updatedTarget).catch(console.warn);
     }
   };
 
   const handleSendDirectMessage = (targetId: string | 'all', title: string, message: string) => {
-    const msgObj = {
-      id: `msg-${Date.now()}`,
-      title,
-      message,
-      timestamp: new Date().toLocaleString([], {
-        month: 'short',
-        day: 'numeric',
-        hour: '2-digit',
-        minute: '2-digit',
-      }),
-      isBroadcast: targetId === 'all',
-      type: 'info' as const,
-    };
+    const msgObj = makeDirectMessageObj(targetId, title, message);
+    const toSave: Investor[] = [];
 
-    setInvestors((prev) =>
-      prev.map((inv) => {
+    setInvestors((prev) => {
+      const updated = prev.map((inv) => {
         if (targetId === 'all' || inv.id === targetId) {
-          return { ...inv, directMessage: msgObj };
+          const nextInv = { ...inv, directMessage: msgObj };
+          toSave.push(nextInv);
+          return nextInv;
         }
         return inv;
-      })
-    );
+      });
+      cacheInvestorsLocally(updated);
+      return updated;
+    });
 
-    if (targetId === 'all' || currentInvestor.id === targetId) {
+    if (targetId === 'all' || currentInvestorRef.current.id === targetId) {
       setCurrentInvestor((prev) => ({ ...prev, directMessage: msgObj }));
+    }
+
+    if (toSave.length > 0) {
+      Promise.all(toSave.map((inv) => saveInvestorToDb(inv))).catch(console.warn);
+    } else if (targetId !== 'all') {
+      const fallback = investorsRef.current.find((i) => i.id === targetId);
+      if (fallback) {
+        saveInvestorToDb({ ...fallback, directMessage: msgObj }).catch(console.warn);
+      }
     }
   };
 
@@ -990,74 +1209,89 @@ export default function App() {
       resolved: false,
     };
     setContactInquiries((prev) => [newInquiry, ...prev]);
-    saveInquiryToDb(newInquiry);
+    saveInquiryToDb(newInquiry).catch(console.warn);
   };
 
   const handleMarkInquiryRead = (id: string, read: boolean) => {
     setContactInquiries((prev) =>
       prev.map((inq) => (inq.id === id ? { ...inq, read } : inq))
     );
+    updateInquiryInDb(id, { read }).catch(console.warn);
   };
 
   const handleToggleInquiryResolved = (id: string) => {
+    let nextResolved = true;
     setContactInquiries((prev) =>
-      prev.map((inq) => (inq.id === id ? { ...inq, resolved: !inq.resolved } : inq))
+      prev.map((inq) => {
+        if (inq.id === id) {
+          nextResolved = !inq.resolved;
+          return { ...inq, resolved: nextResolved };
+        }
+        return inq;
+      })
     );
+    updateInquiryInDb(id, { resolved: nextResolved }).catch(console.warn);
   };
 
   const handleDeleteInquiry = (id: string) => {
     setContactInquiries((prev) => prev.filter((inq) => inq.id !== id));
+    deleteInquiryFromDb(id).catch(console.warn);
   };
 
   const handleMatchAssistanceOrders = (renderOrderId: string, getOrderId: string) => {
-    const renderOrd = assistanceOrders.find((o) => o.id === renderOrderId);
-    const getOrd = assistanceOrders.find((o) => o.id === getOrderId);
+    const renderOrd = ordersRef.current.find((o) => o.id === renderOrderId);
+    const getOrd = ordersRef.current.find((o) => o.id === getOrderId);
     if (!renderOrd || !getOrd) return;
+
+    const matchedAt = new Date().toISOString().replace('T', ' ').slice(0, 16);
+    const updatedRenderOrd: AssistanceOrder = {
+      ...renderOrd,
+      status: 'MATCHED',
+      matchedWith: {
+        orderId: getOrd.id,
+        investorId: getOrd.investorId,
+        investorName: getOrd.investorName,
+        phone: getOrd.phone,
+        bankDetails: getOrd.bankDetails,
+        matchedAt,
+      },
+    };
+    const updatedGetOrd: AssistanceOrder = {
+      ...getOrd,
+      status: 'MATCHED',
+      matchedWith: {
+        orderId: renderOrd.id,
+        investorId: renderOrd.investorId,
+        investorName: renderOrd.investorName,
+        phone: renderOrd.phone,
+        bankDetails: renderOrd.bankDetails,
+        matchedAt,
+      },
+    };
 
     setAssistanceOrders((prev) =>
       prev.map((o) => {
-        if (o.id === renderOrderId) {
-          return {
-            ...o,
-            status: 'MATCHED',
-            matchedWith: {
-              orderId: getOrd.id,
-              investorId: getOrd.investorId,
-              investorName: getOrd.investorName,
-              phone: getOrd.phone,
-              bankDetails: getOrd.bankDetails,
-              matchedAt: new Date().toISOString().replace('T', ' ').slice(0, 16),
-            },
-          };
-        }
-        if (o.id === getOrderId) {
-          return {
-            ...o,
-            status: 'MATCHED',
-            matchedWith: {
-              orderId: renderOrd.id,
-              investorId: renderOrd.investorId,
-              investorName: renderOrd.investorName,
-              phone: renderOrd.phone,
-              bankDetails: renderOrd.bankDetails,
-              matchedAt: new Date().toISOString().replace('T', ' ').slice(0, 16),
-            },
-          };
-        }
+        if (o.id === renderOrderId) return updatedRenderOrd;
+        if (o.id === getOrderId) return updatedGetOrd;
         return o;
       })
     );
+
+    const renderOwner = investorsRef.current.find((i) => i.id === updatedRenderOrd.investorId);
+    const getOwner = investorsRef.current.find((i) => i.id === updatedGetOrd.investorId);
+    saveOrderToDb(updatedRenderOrd, renderOwner).catch(console.warn);
+    saveOrderToDb(updatedGetOrd, getOwner).catch(console.warn);
   };
 
-  const handleCreateCustomPeerMatch = (
+  const handleCreateCustomPeerMatch = async (
     supporterId: string,
     recipientId: string,
     amount: number,
     payerPhone: string,
     recipientBank: { bankName: string; accountNumber: string; accountName: string; phone: string }
   ) => {
-    const supporter = investors.find((i) => i.id === supporterId);
-    const recipient = investors.find((i) => i.id === recipientId);
+    const supporter = investorsRef.current.find((i) => i.id === supporterId);
+    const recipient = investorsRef.current.find((i) => i.id === recipientId);
     if (!supporter || !recipient) return;
 
     const renderOrderId = `ORD-R-${Math.floor(100 + Math.random() * 900)}`;
@@ -1116,130 +1350,161 @@ export default function App() {
 
     setAssistanceOrders((prev) => [renderOrder, getOrder, ...prev]);
 
-    handleSendDirectMessage(
+    const supporterMsg = makeDirectMessageObj(
       supporter.id,
       'Peer Payment Assigned',
       `You have been matched to render assistance of ₦${amount.toLocaleString()} to ${recipient.fullName}. Bank: ${recipientBank.bankName} (${recipientBank.accountNumber}, ${recipientBank.accountName}). Contact receiver: ${recipientBank.phone || recipient.phone}.`
     );
-
-    handleSendDirectMessage(
+    const recipientMsg = makeDirectMessageObj(
       recipient.id,
       'Matched Supporter Assigned',
       `A supporter (${supporter.fullName}, Phone: ${payerPhone || supporter.phone}) has been assigned to pay ₦${amount.toLocaleString()} to your bank account.`
     );
+
+    const updatedSupporter = { ...supporter, directMessage: supporterMsg };
+    const updatedRecipient = { ...recipient, directMessage: recipientMsg };
+
+    setInvestors((prev) => {
+      const updated = prev.map((inv) => {
+        if (inv.id === supporter.id) return updatedSupporter;
+        if (inv.id === recipient.id) return updatedRecipient;
+        return inv;
+      });
+      cacheInvestorsLocally(updated);
+      return updated;
+    });
+
+    if (currentInvestorRef.current.id === supporter.id) setCurrentInvestor(updatedSupporter);
+    if (currentInvestorRef.current.id === recipient.id) setCurrentInvestor(updatedRecipient);
+
+    await Promise.all([saveInvestorToDb(updatedSupporter), saveInvestorToDb(updatedRecipient)]);
+    await Promise.all([
+      saveOrderToDb(renderOrder, updatedSupporter),
+      saveOrderToDb(getOrder, updatedRecipient),
+    ]);
   };
 
-  const handleConfirmAssistanceSettlement = (orderId: string) => {
+  const handleConfirmAssistanceSettlement = async (orderId: string) => {
     const nowTime = new Date().toISOString().replace('T', ' ').slice(0, 16);
     const today = new Date().toISOString().split('T')[0];
     const withdrawal = new Date(Date.now() + 20 * 24 * 60 * 60 * 1000).toISOString().split('T')[0];
 
     let payerId: string | null = null;
-    let payerName = '';
     let recipientId: string | null = null;
     let confirmedAmount = 0;
 
-    // 1. Mark orders confirmed & admin approved
-    setAssistanceOrders((prev) =>
-      prev.map((o) => {
-        if (o.id === orderId || o.matchedWith?.orderId === orderId) {
-          if (o.type === 'RENDER') {
-            payerId = o.investorId;
-            payerName = o.investorName;
-            recipientId = o.matchedWith?.investorId || null;
-            confirmedAmount = o.amount;
-          } else {
-            recipientId = o.investorId;
-            payerId = o.matchedWith?.investorId || null;
-            payerName = o.matchedWith?.investorName || '';
-            confirmedAmount = o.amount;
-          }
-          return {
-            ...o,
-            status: 'CONFIRMED' as const,
-            adminApproved: true,
-            adminApprovedAt: nowTime,
-            matchedWith: o.matchedWith
-              ? {
-                  ...o.matchedWith,
-                  adminApproved: true,
-                  adminApprovedAt: nowTime,
-                }
-              : undefined,
-          };
+    const updatedOrdersToSave: AssistanceOrder[] = [];
+    const nextOrders = ordersRef.current.map((o) => {
+      if (o.id === orderId || o.matchedWith?.orderId === orderId) {
+        if (o.type === 'RENDER') {
+          payerId = o.investorId;
+          recipientId = o.matchedWith?.investorId || null;
+          confirmedAmount = o.amount;
+        } else {
+          recipientId = o.investorId;
+          payerId = o.matchedWith?.investorId || null;
+          confirmedAmount = o.amount;
         }
-        return o;
-      })
-    );
+        const updatedOrd: AssistanceOrder = {
+          ...o,
+          status: 'CONFIRMED',
+          adminApproved: true,
+          adminApprovedAt: nowTime,
+          matchedWith: o.matchedWith
+            ? {
+                ...o.matchedWith,
+                adminApproved: true,
+                adminApprovedAt: nowTime,
+              }
+            : undefined,
+        };
+        updatedOrdersToSave.push(updatedOrd);
+        return updatedOrd;
+      }
+      return o;
+    });
 
-    // 2. Activate payer so growth progress starts counting!
+    setAssistanceOrders(nextOrders);
+
+    let updatedPayerToSave: Investor | null = null;
+    let updatedRecipientToSave: Investor | null = null;
+
     if (payerId) {
       const targetPayerId = payerId;
-      setInvestors((prev) => {
-        const updated = prev.map((inv) => {
-          if (inv.id === targetPayerId) {
-            return {
-              ...inv,
-              status: 'ACTIVE' as const,
-              activeAssistance: (inv.activeAssistance || 0) > 0 ? inv.activeAssistance : confirmedAmount,
-              totalAssisted: (inv.totalAssisted || 0) + confirmedAmount,
-              assistanceDate: today,
-              withdrawalDate: withdrawal,
-              dividendPercent: Math.max(5, inv.dividendPercent || 5), // Day 1: 5% starts counting!
-              dividendPaused: false,
-            };
-          }
-          return inv;
-        });
-        try {
-          localStorage.setItem('farmbase_all_investors', JSON.stringify(updated));
-        } catch (e) {
-          console.warn(e);
-        }
-        return updated;
-      });
-
-      if (currentInvestor.id === targetPayerId) {
-        setCurrentInvestor((prev) => ({
-          ...prev,
-          status: 'ACTIVE' as const,
-          activeAssistance: (prev.activeAssistance || 0) > 0 ? prev.activeAssistance : confirmedAmount,
-          totalAssisted: (prev.totalAssisted || 0) + confirmedAmount,
+      const payerMsg = makeDirectMessageObj(
+        targetPayerId,
+        'Payment Approved & Growth Started!',
+        `Your assistance payment of ₦${confirmedAmount.toLocaleString()} has been officially verified and approved by Admin. Your 20-day agricultural growth progress is now active and counting (Day 1: 5%).`
+      );
+      const payerInv = investorsRef.current.find((i) => i.id === targetPayerId);
+      if (payerInv) {
+        updatedPayerToSave = {
+          ...payerInv,
+          status: 'ACTIVE',
+          activeAssistance: (payerInv.activeAssistance || 0) > 0 ? payerInv.activeAssistance : confirmedAmount,
+          totalAssisted: (payerInv.totalAssisted || 0) + confirmedAmount,
           assistanceDate: today,
           withdrawalDate: withdrawal,
-          dividendPercent: Math.max(5, prev.dividendPercent || 5),
+          dividendPercent: Math.max(5, payerInv.dividendPercent || 5),
           dividendPaused: false,
-        }));
+          directMessage: payerMsg,
+        };
       }
 
-      // Add active growth record to assistance history
       const newHistoryItem: AssistanceHistoryItem = {
         id: `hist-approved-${Date.now()}`,
         investorId: targetPayerId,
         sector: 'Mechanized Grain & Hybrid Maize Production',
         amount: confirmedAmount,
-        expectedYield: Math.round(confirmedAmount * 0.20),
+        expectedYield: Math.round(confirmedAmount * 0.2),
         dateAssisted: today,
         withdrawalDate: withdrawal,
         progressPercent: 5,
         status: 'ACTIVE_GROWTH',
       };
       setAssistanceHistory((prev) => [newHistoryItem, ...prev]);
-
-      handleSendDirectMessage(
-        targetPayerId,
-        'Payment Approved & Growth Started!',
-        `Your assistance payment of ₦${confirmedAmount.toLocaleString()} has been officially verified and approved by Admin. Your 20-day agricultural growth progress is now active and counting (Day 1: 5%).`
-      );
+      saveHistoryToDb(newHistoryItem).catch(console.warn);
     }
 
     if (recipientId) {
-      handleSendDirectMessage(
-        recipientId,
-        'Assistance Order Released by Admin',
-        `Admin has confirmed and finalized the ₦${confirmedAmount.toLocaleString()} assistance release for your account.`
-      );
+      const recInv = investorsRef.current.find((i) => i.id === recipientId);
+      if (recInv) {
+        updatedRecipientToSave = {
+          ...recInv,
+          directMessage: makeDirectMessageObj(
+            recipientId,
+            'Assistance Order Released by Admin',
+            `Admin has confirmed and finalized the ₦${confirmedAmount.toLocaleString()} assistance release for your account.`
+          ),
+        };
+      }
     }
+
+    setInvestors((prev) => {
+      const updated = prev.map((inv) => {
+        if (updatedPayerToSave && inv.id === updatedPayerToSave.id) return updatedPayerToSave;
+        if (updatedRecipientToSave && inv.id === updatedRecipientToSave.id) return updatedRecipientToSave;
+        return inv;
+      });
+      cacheInvestorsLocally(updated);
+      return updated;
+    });
+
+    if (updatedPayerToSave && currentInvestorRef.current.id === updatedPayerToSave.id) {
+      setCurrentInvestor(updatedPayerToSave);
+    }
+    if (updatedRecipientToSave && currentInvestorRef.current.id === updatedRecipientToSave.id) {
+      setCurrentInvestor(updatedRecipientToSave);
+    }
+
+    if (updatedPayerToSave) await saveInvestorToDb(updatedPayerToSave);
+    if (updatedRecipientToSave) await saveInvestorToDb(updatedRecipientToSave);
+    await Promise.all(
+      updatedOrdersToSave.map((ord) => {
+        const owner = investorsRef.current.find((i) => i.id === ord.investorId);
+        return saveOrderToDb(ord, owner);
+      })
+    );
   };
 
   // Find active matched order for current investor if any (strictly when matched to a peer)
@@ -1248,7 +1513,7 @@ export default function App() {
       ? assistanceOrders.find(
           (o) =>
             o.investorId === currentInvestor.id &&
-            o.status === 'MATCHED' &&
+            (o.status === 'MATCHED' || o.status === 'PAYMENT_PENDING') &&
             Boolean(o.matchedWith?.investorName)
         )
       : undefined;
@@ -1476,6 +1741,7 @@ export default function App() {
         isOpen={isMemberLoginOpen}
         onClose={() => setIsMemberLoginOpen(false)}
         investors={investors}
+        onSyncInvestors={syncInvestorsFromExternalList}
         onSelectInvestor={(inv) => {
           setCurrentInvestor(inv);
           setIsMemberLoggedIn(true);
